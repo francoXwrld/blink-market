@@ -1,0 +1,31 @@
+const { generateKeyPairSync } = require('crypto');
+
+// Generate native Ed25519 keypair (same curve Solana uses)
+const keyPair = generateKeyPairSync('ed25519');
+const pubKeyDer = keyPair.publicKey.export({ format: 'der', type: 'spki' });
+const pubKeyBytes = pubKeyDer.subarray(pubKeyDer.length - 32);
+
+// Standard Base58 encoder for Solana address format
+const ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+function encodeBase58(buffer) {
+  let digits = [0];
+  for (let i = 0; i < buffer.length; i++) {
+    let carry = buffer[i];
+    for (let j = 0; j < digits.length; j++) {
+      carry += digits[j] << 8;
+      digits[j] = carry % 58;
+      carry = (carry / 58) | 0;
+    }
+    while (carry > 0) {
+      digits.push(carry % 58);
+      carry = (carry / 58) | 0;
+    }
+  }
+  let string = '';
+  for (let i = 0; i < buffer.length && buffer[i] === 0; i++) string += ALPHABET[0];
+  for (let i = digits.length - 1; i >= 0; i--) string += ALPHABET[digits[i]];
+  return string;
+}
+
+const walletAddress = encodeBase58(pubKeyBytes);
+console.log('WALLET:', walletAddress);
