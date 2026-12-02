@@ -13,23 +13,28 @@ import {
 } from "@solana/web3.js";
 import { createPmAmmSwapInstruction } from "./pmAmm";
 
-
-
 const JSON_HEADERS = {
   ...ACTIONS_CORS_HEADERS,
   "Content-Type": "application/json",
 };
 
-// Dedicated Market Pool PublicKey for "SOL $300 before Q4 ends"
 const DEFAULT_MARKET_ID = new PublicKey(
   "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin"
 );
 
-export async function GET(_request: Request) {
+export async function GET(request: Request) {
+  const url = new URL(request.url);
+  const marketSlug = url.searchParams.get("market") || "sol-300";
+  const customTitle =
+    url.searchParams.get("title") || "Will SOL hit $300 before Q4 ends?";
+
+  const encodedTitle = encodeURIComponent(customTitle);
+  const encodedMarket = encodeURIComponent(marketSlug);
+
   const payload: ActionGetResponse = {
     type: "action",
     icon: "https://solana.com",
-    title: "BlinkMarket - Will SOL hit $300 before Q4 ends?",
+    title: `BlinkMarket - ${customTitle}`,
     description:
       "Trade YES/NO outcome tokens directly on-chain via Spark pm-AMM & Solana Blinks.",
     label: "Trade Outcome",
@@ -38,17 +43,17 @@ export async function GET(_request: Request) {
         {
           type: "transaction",
           label: "Buy YES (0.1 SOL)",
-          href: "/api/actions/predict?choice=yes&amount=0.1",
+          href: `/api/actions/predict?choice=yes&amount=0.1&market=${encodedMarket}&title=${encodedTitle}`,
         },
         {
           type: "transaction",
           label: "Buy NO (0.1 SOL)",
-          href: "/api/actions/predict?choice=no&amount=0.1",
+          href: `/api/actions/predict?choice=no&amount=0.1&market=${encodedMarket}&title=${encodedTitle}`,
         },
         {
           type: "transaction",
           label: "Custom Trade",
-          href: "/api/actions/predict?choice={choice}&amount={amount}",
+          href: `/api/actions/predict?choice={choice}&amount={amount}&market=${encodedMarket}&title=${encodedTitle}`,
           parameters: [
             {
               name: "choice",
@@ -105,7 +110,6 @@ export async function POST(request: Request) {
     const amountLamports = Math.round(amountSol * LAMPORTS_PER_SOL);
     const isYesOutcome = choice === "yes";
 
-    // Build the Spark pm-AMM swap instruction
     const swapInstruction = await createPmAmmSwapInstruction(
       voter,
       DEFAULT_MARKET_ID,
@@ -120,7 +124,7 @@ export async function POST(request: Request) {
     transaction.feePayer = voter;
     transaction.recentBlockhash = latestBlockhash.blockhash;
 
-       const serializedTransaction = Buffer.from(
+        const serializedTransaction = Buffer.from(
   await transaction.serialize({
     requireAllSignatures: false,
     verifySignatures: false,
