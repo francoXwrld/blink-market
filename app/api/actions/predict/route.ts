@@ -9,41 +9,71 @@ import {
   Connection,
   LAMPORTS_PER_SOL,
   PublicKey,
-  SystemProgram,
   Transaction,
 } from "@solana/web3.js";
-import { NextResponse } from "next/server";
+import { createPmAmmSwapInstruction } from "./pmAmm";
 
-export async function GET() {
+
+
+const JSON_HEADERS = {
+  ...ACTIONS_CORS_HEADERS,
+  "Content-Type": "application/json",
+};
+
+// Dedicated Market Pool PublicKey for "SOL $300 before Q4 ends"
+const DEFAULT_MARKET_ID = new PublicKey(
+  "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin"
+);
+
+export async function GET(_request: Request) {
   const payload: ActionGetResponse = {
     type: "action",
-    icon: "https://solana.com/favicon.ico",
-    title: "BlinkMarket - Will SOL hit $300 in 2026?",
-    description: "Predict the outcome on-chain using Solana blinks.",
-    label: "Vote Yes",
+    icon: "https://solana.com",
+    title: "BlinkMarket - Will SOL hit $300 before Q4 ends?",
+    description:
+      "Trade YES/NO outcome tokens directly on-chain via Spark pm-AMM & Solana Blinks.",
+    label: "Trade Outcome",
     links: {
       actions: [
         {
           type: "transaction",
-          label: "Vote Yes (0.1 SOL)",
-          href: "/api/actions/predict?choice=yes",
+          label: "Buy YES (0.1 SOL)",
+          href: "/api/actions/predict?choice=yes&amount=0.1",
         },
         {
           type: "transaction",
-          label: "Vote No (0.1 SOL)",
-          href: "/api/actions/predict?choice=no",
+          label: "Buy NO (0.1 SOL)",
+          href: "/api/actions/predict?choice=no&amount=0.1",
+        },
+        {
+          type: "transaction",
+          label: "Custom Trade",
+          href: "/api/actions/predict?choice={choice}&amount={amount}",
+          parameters: [
+            {
+              name: "choice",
+              label: "Outcome (yes or no)",
+              required: true,
+            },
+            {
+              name: "amount",
+              label: "Amount in SOL (e.g. 0.05)",
+              required: true,
+            },
+          ],
         },
       ],
     },
   };
 
-  return NextResponse.json(payload, {
-    headers: ACTIONS_CORS_HEADERS,
+  return new Response(JSON.stringify(payload), {
+    status: 200,
+    headers: JSON_HEADERS,
   });
 }
 
 export async function OPTIONS() {
-  return new NextResponse(null, {
+  return new Response(null, {
     status: 204,
     headers: ACTIONS_CORS_HEADERS,
   });
@@ -52,38 +82,45 @@ export async function OPTIONS() {
 export async function POST(request: Request) {
   try {
     const url = new URL(request.url);
-    const choice = url.searchParams.get("choice");
+    const choice = url.searchParams.get("choice")?.toLowerCase();
+    const amountParam = url.searchParams.get("amount") || "0.1";
+    const amountSol = parseFloat(amountParam);
 
     if (choice !== "yes" && choice !== "no") {
-      return NextResponse.json(
-        { message: "Invalid choice" },
-        {
-          status: 400,
-          headers: ACTIONS_CORS_HEADERS,
-        }
+      return new Response(
+        JSON.stringify({ message: "Invalid choice. Please enter 'yes' or 'no'." }),
+        { status: 400, headers: JSON_HEADERS }
+      );
+    }
+
+    if (isNaN(amountSol) || amountSol <= 0) {
+      return new Response(
+        JSON.stringify({ message: "Invalid SOL amount." }),
+        { status: 400, headers: JSON_HEADERS }
       );
     }
 
     const body: ActionPostRequest = await request.json();
     const voter = new PublicKey(body.account);
-    const treasury = new PublicKey(
-      "EvWE8LGzzyZRDASKLnLBy9qZRuL8iaJYiPf2mRZh75yV"
+    const amountLamports = Math.round(amountSol * LAMPORTS_PER_SOL);
+    const isYesOutcome = choice === "yes";
+
+    // Build the Spark pm-AMM swap instruction
+    const swapInstruction = await createPmAmmSwapInstruction(
+      voter,
+      DEFAULT_MARKET_ID,
+      isYesOutcome,
+      amountLamports
     );
 
-    const connection = new Connection(clusterApiUrl("devnet"));
+    const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
     const latestBlockhash = await connection.getLatestBlockhash();
 
-    const transaction = new Transaction().add(
-      SystemProgram.transfer({
-        fromPubkey: voter,
-        toPubkey: treasury,
-        lamports: Math.round(0.1 * LAMPORTS_PER_SOL),
-      })
-    );
+    const transaction = new Transaction().add(swapInstruction);
     transaction.feePayer = voter;
     transaction.recentBlockhash = latestBlockhash.blockhash;
 
-   const serializedTransaction = Buffer.from(
+       const serializedTransaction = Buffer.from(
   await transaction.serialize({
     requireAllSignatures: false,
     verifySignatures: false,
@@ -95,20 +132,18 @@ export async function POST(request: Request) {
     const payload: ActionPostResponse = {
       type: "transaction",
       transaction: serializedTransaction,
-      message: `Submitted ${choice.toUpperCase()} vote (0.1 SOL) on BlinkMarket`,
+      message: `Swapped ${amountSol} SOL for ${choice.toUpperCase()} shares via Spark pm-AMM!`,
     };
 
-    return NextResponse.json(payload, {
-      headers: ACTIONS_CORS_HEADERS,
+    return new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: JSON_HEADERS,
     });
   } catch (err) {
-    console.error(err);
-    return NextResponse.json(
-      { message: "An unknown error occurred" },
-      {
-        status: 500,
-        headers: ACTIONS_CORS_HEADERS,
-      }
+    console.error("BlinkMarket POST error:", err);
+    return new Response(
+      JSON.stringify({ message: "Failed to build pm-AMM swap transaction." }),
+      { status: 500, headers: JSON_HEADERS }
     );
   }
 }
