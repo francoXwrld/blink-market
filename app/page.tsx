@@ -5,7 +5,8 @@ import { useState } from "react";
 export default function Home() {
   const [copied, setCopied] = useState(false);
 
-  const actionUrl = "https://blink-market.vercel.app/api/actions/predict";
+ const actionUrl = "https://blink-market-five.vercel.app/api/actions/predict";
+
   const dialectUrl = `https://dial.to/devnet?action=solana-action:${encodeURIComponent(actionUrl)}`;
 
   const handleCopy = async () => {
