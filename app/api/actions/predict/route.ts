@@ -2,7 +2,6 @@
   ActionGetResponse,
   ActionPostRequest,
   ActionPostResponse,
-  ACTIONS_CORS_HEADERS,
 } from "@solana/actions";
 import {
   clusterApiUrl,
@@ -12,6 +11,17 @@ import {
   Transaction,
 } from "@solana/web3.js";
 import { createPmAmmSwapInstruction } from "./pmAmm";
+
+// Explicit CORS headers required by Dialect for Netlify & custom domains
+export const ACTIONS_CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
+  "Access-Control-Allow-Headers":
+    "Content-Type, Authorization, Content-Encoding, Accept-Encoding, x-action-version, x-blockchain-ids",
+  "Access-Control-Expose-Headers": "x-action-version, x-blockchain-ids",
+  "x-action-version": "2.4.0",
+  "x-blockchain-ids": "solana:EtWTRABZaYqXxICM2mg5vy1V4n84C1w6", // Devnet genesis hash
+};
 
 const JSON_HEADERS = {
   ...ACTIONS_CORS_HEADERS,
@@ -33,7 +43,7 @@ export async function GET(request: Request) {
 
   const payload: ActionGetResponse = {
     type: "action",
-    icon: "https://solana.com",
+    icon: "https://solana.com/favicon.ico",
     title: `BlinkMarket - ${customTitle}`,
     description:
       "Trade YES/NO outcome tokens directly on-chain via Spark pm-AMM & Solana Blinks.",
@@ -79,7 +89,7 @@ export async function GET(request: Request) {
 
 export async function OPTIONS() {
   return new Response(null, {
-    status: 204,
+    status: 200,
     headers: ACTIONS_CORS_HEADERS,
   });
 }
@@ -124,14 +134,12 @@ export async function POST(request: Request) {
     transaction.feePayer = voter;
     transaction.recentBlockhash = latestBlockhash.blockhash;
 
-        const serializedTransaction = Buffer.from(
-  await transaction.serialize({
-    requireAllSignatures: false,
-    verifySignatures: false,
-  })
-).toString("base64");
-
-
+    const serializedTransaction = Buffer.from(
+      await transaction.serialize({
+        requireAllSignatures: false,
+        verifySignatures: false,
+      })
+    ).toString("base64");
 
     const payload: ActionPostResponse = {
       type: "transaction",
