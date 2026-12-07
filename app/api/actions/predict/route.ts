@@ -1,26 +1,38 @@
-﻿import {
+﻿import type {
   ActionGetResponse,
   ActionPostRequest,
   ActionPostResponse,
 } from "@solana/actions";
+
 import {
-  clusterApiUrl,
   Connection,
-  LAMPORTS_PER_SOL,
   PublicKey,
   Transaction,
+  clusterApiUrl,
 } from "@solana/web3.js";
-import { createPmAmmSwapInstruction } from "./pmAmm";
 
-// Explicit CORS headers required by Dialect for Netlify & custom domains
+import {
+  MARKET_ADDRESS,
+  createPmAmmSwapInstructions,
+} from "./pmAmm";
+
+import {
+  minOutput,
+  quoteSwap,
+} from "../../../../lib/pm-amm-market-helpers";
+
+import type { SwapDirection } from "@pm-amm/sdk";
+
 export const ACTIONS_CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
   "Access-Control-Allow-Headers":
     "Content-Type, Authorization, Content-Encoding, Accept-Encoding, x-action-version, x-blockchain-ids",
-  "Access-Control-Expose-Headers": "x-action-version, x-blockchain-ids",
+  "Access-Control-Expose-Headers":
+    "x-action-version, x-blockchain-ids",
   "x-action-version": "2.4.0",
-  "x-blockchain-ids": "solana:EtWTRABZaYqXxICM2mg5vy1V4n84C1w6", // Devnet genesis hash
+  "x-blockchain-ids":
+    "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
 };
 
 const JSON_HEADERS = {
@@ -28,42 +40,70 @@ const JSON_HEADERS = {
   "Content-Type": "application/json",
 };
 
-const DEFAULT_MARKET_ID = new PublicKey(
-  "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin"
+const MARKET_TITLE = "Will SOL hit $300 before Q4 ends?";
+
+const connection = new Connection(
+  clusterApiUrl("devnet"),
+  "confirmed"
 );
 
-export async function GET(request: Request) {
-  const url = new URL(request.url);
-  const marketSlug = url.searchParams.get("market") || "sol-300";
-  const customTitle =
-    url.searchParams.get("title") || "Will SOL hit $300 before Q4 ends?";
+function jsonResponse(
+  body: unknown,
+  status = 200
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: JSON_HEADERS,
+  });
+}
 
-  const encodedTitle = encodeURIComponent(customTitle);
-  const encodedMarket = encodeURIComponent(marketSlug);
+function parseUsdcAmount(value: string): number {
+  // Accept up to six decimal places because mUSDC has six decimals.
+  if (!/^(?:0|[1-9]\d*)(?:\.\d{1,6})?$/.test(value)) {
+    throw new Error(
+      "Enter a valid mUSDC amount with up to six decimal places."
+    );
+  }
 
+  const amount = Number(value);
+
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 100) {
+    throw new Error("Trade amount must be greater than zero and no more than 100 mUSDC.");
+  }
+
+  const microUnits = Math.round(amount * 1_000_000);
+
+  if (!Number.isSafeInteger(microUnits) || microUnits <= 0) {
+    throw new Error("Invalid mUSDC amount.");
+  }
+
+  return microUnits;
+}
+
+export async function GET() {
   const payload: ActionGetResponse = {
     type: "action",
     icon: "https://solana.com/favicon.ico",
-    title: `BlinkMarket - ${customTitle}`,
+    title: `BlinkMarket - ${MARKET_TITLE}`,
     description:
-      "Trade YES/NO outcome tokens directly on-chain via Spark pm-AMM & Solana Blinks.",
-    label: "Trade Outcome",
+      "Trade YES and NO prediction shares using PREDICT pm-AMM on Solana Devnet. Transactions include live quotes and slippage protection.",
+    label: "Trade mUSDC",
     links: {
       actions: [
         {
           type: "transaction",
-          label: "Buy YES (0.1 SOL)",
-          href: `/api/actions/predict?choice=yes&amount=0.1&market=${encodedMarket}&title=${encodedTitle}`,
+          label: "Buy YES (1 mUSDC)",
+          href: `/api/actions/predict?choice=yes&amount=1`,
         },
         {
           type: "transaction",
-          label: "Buy NO (0.1 SOL)",
-          href: `/api/actions/predict?choice=no&amount=0.1&market=${encodedMarket}&title=${encodedTitle}`,
+          label: "Buy NO (1 mUSDC)",
+          href: `/api/actions/predict?choice=no&amount=1`,
         },
         {
           type: "transaction",
           label: "Custom Trade",
-          href: `/api/actions/predict?choice={choice}&amount={amount}&market=${encodedMarket}&title=${encodedTitle}`,
+          href: `/api/actions/predict?choice={choice}&amount={amount}`,
           parameters: [
             {
               name: "choice",
@@ -72,7 +112,7 @@ export async function GET(request: Request) {
             },
             {
               name: "amount",
-              label: "Amount in SOL (e.g. 0.05)",
+              label: "Amount in mUSDC (e.g. 1)",
               required: true,
             },
           ],
@@ -81,10 +121,7 @@ export async function GET(request: Request) {
     },
   };
 
-  return new Response(JSON.stringify(payload), {
-    status: 200,
-    headers: JSON_HEADERS,
-  });
+  return jsonResponse(payload);
 }
 
 export async function OPTIONS() {
@@ -97,65 +134,142 @@ export async function OPTIONS() {
 export async function POST(request: Request) {
   try {
     const url = new URL(request.url);
-    const choice = url.searchParams.get("choice")?.toLowerCase();
-    const amountParam = url.searchParams.get("amount") || "0.1";
-    const amountSol = parseFloat(amountParam);
+
+    const choice = url.searchParams
+      .get("choice")
+      ?.toLowerCase();
+
+    const amountParam = url.searchParams.get("amount") || "1";
 
     if (choice !== "yes" && choice !== "no") {
-      return new Response(
-        JSON.stringify({ message: "Invalid choice. Please enter 'yes' or 'no'." }),
-        { status: 400, headers: JSON_HEADERS }
+      return jsonResponse(
+        { message: "Invalid choice. Choose yes or no." },
+        400
       );
     }
 
-    if (isNaN(amountSol) || amountSol <= 0) {
-      return new Response(
-        JSON.stringify({ message: "Invalid SOL amount." }),
-        { status: 400, headers: JSON_HEADERS }
+    const amountIn = parseUsdcAmount(amountParam);
+
+    const body = (await request.json()) as ActionPostRequest;
+
+    if (!body.account) {
+      return jsonResponse(
+        { message: "Wallet account is required." },
+        400
       );
     }
 
-    const body: ActionPostRequest = await request.json();
-    const voter = new PublicKey(body.account);
-    const amountLamports = Math.round(amountSol * LAMPORTS_PER_SOL);
-    const isYesOutcome = choice === "yes";
+    let user: PublicKey;
 
-    const swapInstruction = await createPmAmmSwapInstruction(
-      voter,
-      DEFAULT_MARKET_ID,
-      isYesOutcome,
-      amountLamports
+    try {
+      user = new PublicKey(body.account);
+    } catch {
+      return jsonResponse(
+        { message: "Invalid Solana wallet address." },
+        400
+      );
+    }
+
+    const marketAccount = await (async () => {
+      const { PmAmmClient } = await import("@pm-amm/sdk");
+
+      const readOnlyClient = PmAmmClient.readOnly(
+        connection,
+        new PublicKey(
+          "GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y"
+        ),
+        new PublicKey(
+          "3WQ8hCqTNwjrh8WzE2XyoZoUrd1miPcwWfMkmFPUMEWZ"
+        )
+      );
+
+      return readOnlyClient.fetchMarket(MARKET_ADDRESS);
+    })();
+
+    if (!marketAccount) {
+      return jsonResponse(
+        { message: "The PREDICT market could not be found." },
+        404
+      );
+    }
+
+    if (marketAccount.resolved) {
+      return jsonResponse(
+        { message: "This prediction market has already been resolved." },
+        400
+      );
+    }
+
+    const direction: SwapDirection =
+      choice === "yes" ? "usdcToYes" : "usdcToNo";
+
+    // Quote the exact trade against the current market state.
+    const quote = quoteSwap(
+      marketAccount,
+      direction,
+      amountIn
     );
 
-    const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
-    const latestBlockhash = await connection.getLatestBlockhash();
+    if (!quote || !Number.isSafeInteger(quote.out) || quote.out <= 0) {
+      return jsonResponse(
+        { message: "Unable to calculate a valid market quote." },
+        400
+      );
+    }
 
-    const transaction = new Transaction().add(swapInstruction);
-    transaction.feePayer = voter;
+    // Apply 1% slippage protection.
+    const minimumOutput = minOutput(quote, 100);
+
+    const instructions = await createPmAmmSwapInstructions(
+      user,
+      MARKET_ADDRESS,
+      direction,
+      amountIn,
+      minimumOutput
+    );
+
+    const latestBlockhash = await connection.getLatestBlockhash(
+      "confirmed"
+    );
+
+    const transaction = new Transaction();
+
+    transaction.add(...instructions);
+    transaction.feePayer = user;
     transaction.recentBlockhash = latestBlockhash.blockhash;
 
     const serializedTransaction = Buffer.from(
-      await transaction.serialize({
+      transaction.serialize({
         requireAllSignatures: false,
         verifySignatures: false,
       })
     ).toString("base64");
 
+    const outputShares = quote.out / 1_000_000;
+    const minimumShares = minimumOutput / 1_000_000;
+    const amountUsdc = amountIn / 1_000_000;
+
     const payload: ActionPostResponse = {
       type: "transaction",
       transaction: serializedTransaction,
-      message: `Swapped ${amountSol} SOL for ${choice.toUpperCase()} shares via Spark pm-AMM!`,
+      message:
+        `Buy ${choice.toUpperCase()} with ${amountUsdc} mUSDC. ` +
+        `Estimated output: ${outputShares.toFixed(6)} shares. ` +
+        `Minimum output with 1% slippage protection: ${minimumShares.toFixed(6)} shares.`,
     };
 
-    return new Response(JSON.stringify(payload), {
-      status: 200,
-      headers: JSON_HEADERS,
-    });
-  } catch (err) {
-    console.error("BlinkMarket POST error:", err);
-    return new Response(
-      JSON.stringify({ message: "Failed to build pm-AMM swap transaction." }),
-      { status: 500, headers: JSON_HEADERS }
+    return jsonResponse(payload);
+  } catch (error) {
+    console.error("BlinkMarket Action POST error:", error);
+
+    const message =
+      error instanceof Error
+        ? error.message
+        : "An unexpected error occurred.";
+
+    return jsonResponse(
+      { message: `Unable to build the PREDICT swap transaction: ${message}` },
+      500
     );
   }
 }

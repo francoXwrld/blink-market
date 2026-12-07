@@ -1,32 +1,164 @@
-import { PublicKey, TransactionInstruction } from "@solana/web3.js";
+import {
+  createAssociatedTokenAccountInstruction,
+  getAssociatedTokenAddress,
+} from "@solana/spl-token";
 
-// Spark pm-AMM program ID on devnet
+import {
+  ComputeBudgetProgram,
+  Connection,
+  PublicKey,
+  TransactionInstruction,
+  clusterApiUrl,
+} from "@solana/web3.js";
+
+import {
+  CU,
+  PmAmmClient,
+  PROTOCOL_DAO,
+  SwapDirection,
+} from "@pm-amm/sdk";
+
 export const PM_AMM_PROGRAM_ID = new PublicKey(
-  "EvWE8LGzzyZRDASKLnLBy9qZRuL8iaJYiPf2mRZh75yV"
+  "GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y"
 );
 
-/**
- * Generates the instruction for swapping outcome tokens (YES/NO)
- * via the Spark pm-AMM liquidity pool.
- */
-export async function createPmAmmSwapInstruction(
-  userPublicKey: PublicKey,
-  marketId: PublicKey,
-  isYesOutcome: boolean,
-  amountIn: number
-): Promise<TransactionInstruction> {
-  const buffer = Buffer.alloc(33);
-  buffer.writeUInt8(isYesOutcome ? 1 : 0, 0);
-  buffer.writeBigUInt64LE(BigInt(amountIn), 1);
+export const DEVNET_USDC_MINT = new PublicKey(
+  "3WQ8hCqTNwjrh8WzE2XyoZoUrd1miPcwWfMkmFPUMEWZ"
+);
 
-  const instruction = new TransactionInstruction({
-    keys: [
-      { pubkey: userPublicKey, isSigner: true, isWritable: true },
-      { pubkey: marketId, isSigner: false, isWritable: true },
-    ],
-    programId: PM_AMM_PROGRAM_ID,
-    data: buffer,
+export const MARKET_ADDRESS = new PublicKey(
+  "HkVNA627L4HFRJMsHhZGfVJWVTtuGQNvgBtQWNnSdVoC"
+);
+
+export const connection = new Connection(
+  clusterApiUrl("devnet"),
+  "confirmed"
+);
+
+const client = PmAmmClient.readOnly(
+  connection,
+  PM_AMM_PROGRAM_ID,
+  DEVNET_USDC_MINT
+);
+
+async function ensureAtaInstruction(
+  payer: PublicKey,
+  owner: PublicKey,
+  mint: PublicKey,
+  allowOwnerOffCurve = false
+): Promise<TransactionInstruction | null> {
+  const ata = await getAssociatedTokenAddress(
+    mint,
+    owner,
+    allowOwnerOffCurve
+  );
+
+  const accountInfo = await connection.getAccountInfo(ata);
+
+  if (accountInfo) {
+    return null;
+  }
+
+  return createAssociatedTokenAccountInstruction(
+    payer,
+    ata,
+    owner,
+    mint
+  );
+}
+
+export async function createPmAmmSwapInstructions(
+  user: PublicKey,
+  market: PublicKey,
+  direction: SwapDirection,
+  amountIn: number,
+  minOutput: number
+): Promise<TransactionInstruction[]> {
+  if (!Number.isSafeInteger(amountIn) || amountIn <= 0) {
+    throw new Error("Invalid swap input amount.");
+  }
+
+  if (!Number.isSafeInteger(minOutput) || minOutput <= 0) {
+    throw new Error("Invalid minimum swap output.");
+  }
+
+  if (!market.equals(MARKET_ADDRESS)) {
+    throw new Error("Unsupported prediction market.");
+  }
+
+  const marketAccount = await client.fetchMarket(market);
+
+  if (!marketAccount) {
+    throw new Error("PREDICT market was not found on Devnet.");
+  }
+
+  if (!marketAccount.collateralMint.equals(DEVNET_USDC_MINT)) {
+    throw new Error("Unexpected collateral mint for this market.");
+  }
+
+  const authority = marketAccount.authority;
+
+  const preInstructions: TransactionInstruction[] = [];
+
+  // Create the user's YES, NO and collateral token accounts if missing.
+  for (const mint of [
+    client.yesMint(market),
+    client.noMint(market),
+    marketAccount.collateralMint,
+  ]) {
+    const instruction = await ensureAtaInstruction(
+      user,
+      user,
+      mint
+    );
+
+    if (instruction) {
+      preInstructions.push(instruction);
+    }
+  }
+
+  // Ensure the protocol DAO can receive its share of swap fees.
+  const daoInstruction = await ensureAtaInstruction(
+    user,
+    PROTOCOL_DAO,
+    marketAccount.collateralMint,
+    true
+  );
+
+  if (daoInstruction) {
+    preInstructions.push(daoInstruction);
+  }
+
+  // Ensure the market creator can receive its share of swap fees.
+  if (!authority.equals(user)) {
+    const creatorInstruction = await ensureAtaInstruction(
+      user,
+      authority,
+      marketAccount.collateralMint,
+      true
+    );
+
+    if (creatorInstruction) {
+      preInstructions.push(creatorInstruction);
+    }
+  }
+
+  // Build the actual swap using the official PREDICT SDK.
+  const swapInstruction = await client.ix.swap({
+    signer: user,
+    market,
+    direction,
+    amountIn,
+    minOutput,
+    creatorAuthority: authority,
+    collateralMint: marketAccount.collateralMint,
   });
 
-  return instruction;
+  return [
+    ComputeBudgetProgram.setComputeUnitLimit({
+      units: CU.HEAVY,
+    }),
+    ...preInstructions,
+    swapInstruction,
+  ];
 }
