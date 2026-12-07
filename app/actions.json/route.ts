@@ -12,8 +12,8 @@ export async function GET() {
     JSON.stringify({
       rules: [
         {
-          pathPattern: "/",
-          apiPath: "/api/actions/predict",
+          pathPattern: "/api/actions/**",
+          apiPath: "/api/actions/**",
         },
       ],
     }),
