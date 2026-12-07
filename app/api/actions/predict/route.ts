@@ -83,7 +83,7 @@ function parseUsdcAmount(value: string): number {
 export async function GET() {
   const payload: ActionGetResponse = {
     type: "action",
-    icon: "https://solana.com/favicon.ico",
+   icon: "https://blink-market-solana.netlify.app/blinkmarket-icon.svg",
     title: `BlinkMarket - ${MARKET_TITLE}`,
     description:
       "Trade YES and NO prediction shares using PREDICT pm-AMM on Solana Devnet. Transactions include live quotes and slippage protection.",
