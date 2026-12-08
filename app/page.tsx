@@ -1,7 +1,8 @@
 
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import bs58 from "bs58";
 import {
   Transaction,
   VersionedTransaction,
@@ -25,6 +26,13 @@ const PM_AMM_PROGRAM_ID = new PublicKey(
 
 const DEVNET_USDC_MINT = new PublicKey(
   "3WQ8hCqTNwjrh8WzE2XyoZoUrd1miPcwWfMkmFPUMEWZ"
+);
+const YES_MINT = new PublicKey(
+  "9d8sZfhSFqvM1qR6Es55Hqbe73QcF78CcFuvspGW9brU"
+);
+
+const NO_MINT = new PublicKey(
+  "9NvkNCV7TfwGHkHokLniyN7o1temS3hvQRVqxVJUm2u"
 );
 
 const DEVNET_RPC = "https://api.devnet.solana.com";
@@ -71,6 +79,8 @@ declare global {
 }
 
 export default function Home() {
+  const swapInProgressRef = useRef(false);
+  const [swapInProgress, setSwapInProgress] = useState(false);
   const [market, setMarket] = useState<ActionData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -87,10 +97,17 @@ export default function Home() {
   const [chainMarketError, setChainMarketError] = useState("");
 
   const [tradeDirection, setTradeDirection] =
-    useState<"usdcToYes" | "usdcToNo">("usdcToYes");
+  useState<
+    "usdcToYes" |
+    "usdcToNo" |
+    "yesToUsdc" |
+    "noToUsdc"
+  >("usdcToYes");
 
   const [tradeAmount, setTradeAmount] = useState("1");
   const [tradeMessage, setTradeMessage] = useState("");
+  const [yesBalance, setYesBalance] = useState<number | null>(null);
+const [noBalance, setNoBalance] = useState<number | null>(null);
 
   // Load Solana Action market information.
   useEffect(() => {
@@ -143,6 +160,11 @@ export default function Home() {
           setChainMarketError("");
 
           console.log("LIVE PREDICT MARKET:", account);
+          console.log("COLLATERAL MINT CHECK:", {
+            actual: account.collateralMint.toBase58(),
+            configured: DEVNET_USDC_MINT.toBase58(),
+            matches: account.collateralMint.equals(DEVNET_USDC_MINT),
+          });
           console.log("LIVE MARKET STATE:", marketState(account));
         }
       } catch (err) {
@@ -163,7 +185,41 @@ export default function Home() {
       window.clearInterval(interval);
     };
   }, [createdMarketAddress]);
+async function refreshShareBalances(
+  address: string
+): Promise<{ yes: number; no: number }> {
+  const connection = new Connection(DEVNET_RPC, "confirmed");
+  const owner = new PublicKey(address);
 
+  const [yesAccounts, noAccounts] = await Promise.all([
+    connection.getParsedTokenAccountsByOwner(owner, {
+      mint: YES_MINT,
+    }),
+    connection.getParsedTokenAccountsByOwner(owner, {
+      mint: NO_MINT,
+    }),
+  ]);
+
+  const yesRaw = yesAccounts.value.reduce(
+    (total, account) =>
+      total + Number(account.account.data.parsed.info.tokenAmount.amount),
+    0
+  );
+
+  const noRaw = noAccounts.value.reduce(
+    (total, account) =>
+      total + Number(account.account.data.parsed.info.tokenAmount.amount),
+    0
+  );
+
+  const yes = yesRaw / 1_000_000;
+  const no = noRaw / 1_000_000;
+
+  setYesBalance(yes);
+  setNoBalance(no);
+
+  return { yes, no };
+}
   async function connectWallet() {
     try {
       const provider = window.phantom?.solana ?? window.solana;
@@ -177,7 +233,9 @@ export default function Home() {
 
       setPhantomProvider(provider);
       setWalletAddress(response.publicKey.toString());
-      setWalletMessage("Phantom wallet connected.");
+setWalletMessage("Phantom wallet connected.");
+
+await refreshShareBalances(response.publicKey.toString());
     } catch {
       setWalletMessage("Wallet connection was cancelled or failed.");
     }
@@ -297,31 +355,260 @@ export default function Home() {
         latestBlockhash.lastValidBlockHeight
       );
 
+      console.log("=== PRE-SIGN TRANSACTION INSPECTION ===");
+      console.log("Fee payer:", tx.feePayer?.toBase58());
+      console.log("Blockhash:", tx.recentBlockhash);
+
+      tx.instructions.forEach((ix, index) => {
+        console.log(`Instruction ${index + 1}`);
+        console.log("Program:", ix.programId.toBase58());
+        console.log(
+          "Accounts:",
+          ix.keys.map((key) => ({
+            address: key.pubkey.toBase58(),
+            signer: key.isSigner,
+            writable: key.isWritable,
+          }))
+        );
+        console.log("Data (hex):", Array.from(ix.data, (byte) => byte.toString(16).padStart(2, "0")).join(""));
+      });
+
+      console.log("=== END PRE-SIGN INSPECTION ===");
       // Phantom signs the prepared transaction.
-      const signedTransaction = await wallet.signTransaction(tx);
+      const phantomSignedTransaction = await wallet.signTransaction(tx);
+
+  // Rehydrate Phantom's result into this app's local web3.js Transaction class.
+  const signedTransaction = Transaction.from(
+    phantomSignedTransaction.serialize({
+      requireAllSignatures: false,
+      verifySignatures: false,
+    })
+  );
+
+  if (!(signedTransaction instanceof Transaction)) {
+    throw new Error("Failed to normalize Phantom-signed legacy transaction.");
+  }
+
+  console.log("NORMALIZED TX IS LEGACY:", signedTransaction instanceof Transaction);
+  console.log("NORMALIZED TX BLOCKHASH:", signedTransaction.recentBlockhash);
+  console.log("NORMALIZED TX SIGNATURE COUNT:", signedTransaction.signatures.length);
+
+      // TEMPORARY: Simulate the signed legacy transaction before broadcasting.
+      console.log("=== SIGNED TRANSACTION SIMULATION ===");
+
+  const diagnosticTx = signedTransaction as any;
+
+  console.log("SIGNED TX CONSTRUCTOR:", diagnosticTx?.constructor?.name);
+  console.log("SIGNED TX IS LEGACY:", signedTransaction instanceof Transaction);
+  console.log("SIGNED TX IS VERSIONED:", signedTransaction instanceof VersionedTransaction);
+  console.log("SIGNED TX KEYS:", Object.keys(diagnosticTx ?? {}));
+  console.log("SIGNED TX MESSAGE:", diagnosticTx?.message ?? null);
+  console.log("SIGNED TX MESSAGE HEADER:", diagnosticTx?.message?.header ?? null);
+  console.log(
+    "SIGNED TX BLOCKHASH:",
+    diagnosticTx?.recentBlockhash ?? diagnosticTx?.message?.recentBlockhash ?? null
+  );
+  console.log("SIGNED TX SIGNATURE COUNT:", diagnosticTx?.signatures?.length ?? null);
+
+      const simulation = await connection.simulateTransaction(
+        signedTransaction
+      );
+
+      console.log("SIMULATION ERROR:", simulation.value.err);
+      console.log("SIMULATION LOGS:", simulation.value.logs);
+
+      if (simulation.value.err) {
+        throw new Error(
+          `Transaction simulation failed: ${JSON.stringify(
+            simulation.value.err
+          )}\n${simulation.value.logs?.join("\n") ?? ""}`
+        );
+      }
+
+      console.log("SIMULATION PASSED.");
+
+
+      // Capture the wallet signature before broadcasting.
+      const localSignatureBytes = signedTransaction.signature;
+
+      if (!localSignatureBytes) {
+        throw new Error(
+          "Signed transaction is missing its fee-payer signature."
+        );
+      }
+
+      const localSignature = bs58.encode(localSignatureBytes);
 
       // Submit the signed transaction.
-      const signature = await connection.sendRawTransaction(
-        signedTransaction.serialize(),
-        {
-          skipPreflight: options.skipPreflight,
-          preflightCommitment:
-            options.preflightCommitment || options.commitment,
-          minContextSlot: options.minContextSlot,
-        }
-      );
+      let signature: string;
 
-      console.log("TRANSACTION SUBMITTED:", signature);
+      try {
+        signature = await connection.sendRawTransaction(
+          signedTransaction.serialize(),
+          {
+            skipPreflight: options.skipPreflight,
+            preflightCommitment:
+              options.preflightCommitment || options.commitment,
+            minContextSlot: options.minContextSlot,
+          }
+        );
+
+        if (signature !== localSignature) {
+          throw new Error(
+            `RPC signature mismatch. Local: ${localSignature}; RPC: ${signature}`
+          );
+        }
+
+        console.log("TRANSACTION SUBMITTED:", signature);
+      } catch (broadcastError) {
+        console.error("BROADCAST REQUEST ERROR:", broadcastError);
+
+        const statusResult = await connection
+          .getSignatureStatuses([localSignature], {
+            searchTransactionHistory: true,
+          })
+          .catch(() => null);
+
+        const status = statusResult?.value[0] ?? null;
+
+        if (status?.err) {
+          throw new Error(
+            `Transaction failed on-chain: ${JSON.stringify(
+              status.err
+            )}\nSignature: ${localSignature}`
+          );
+        }
+
+        if (
+          status &&
+          (status.confirmationStatus === "confirmed" ||
+            status.confirmationStatus === "finalized")
+        ) {
+          console.log(
+            "TRANSACTION CONFIRMED THROUGH BROADCAST RECOVERY:",
+            localSignature
+          );
+          return localSignature;
+        }
+
+        const transactionDetails = await connection
+          .getTransaction(localSignature, {
+            commitment: "confirmed",
+            maxSupportedTransactionVersion: 0,
+          })
+          .catch(() => null);
+
+        if (transactionDetails?.meta) {
+          if (transactionDetails.meta.err) {
+            throw new Error(
+              `Transaction failed on-chain: ${JSON.stringify(
+                transactionDetails.meta.err
+              )}\nSignature: ${localSignature}\n${
+                transactionDetails.meta.logMessages?.join("\n") ?? ""
+              }`
+            );
+          }
+
+          console.log(
+            "TRANSACTION CONFIRMED THROUGH BROADCAST TRANSACTION LOOKUP:",
+            localSignature
+          );
+          return localSignature;
+        }
+
+        throw new Error(
+          `TRANSACTION BROADCAST STATUS IS UNKNOWN.\n` +
+          `Signature: ${localSignature}\n` +
+          `Do not submit this swap again until this signature has been checked on Devnet.\n` +
+          `Broadcast error: ${
+            broadcastError instanceof Error
+              ? broadcastError.message
+              : String(broadcastError)
+          }`
+        );
+      }
 
       // Confirm using the original blockhash validity window.
-      const confirmation = await connection.confirmTransaction(
-        {
-          signature,
-          blockhash: latestBlockhash.blockhash,
-          lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
-        },
-        options.commitment
-      );
+      let confirmation: Awaited<
+        ReturnType<typeof connection.confirmTransaction>
+      >;
+
+      try {
+        confirmation = await connection.confirmTransaction(
+          {
+            signature,
+            blockhash: latestBlockhash.blockhash,
+            lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
+          },
+          options.commitment
+        );
+      } catch (confirmationError) {
+        console.error("CONFIRMATION REQUEST ERROR:", confirmationError);
+
+        const statusResult = await connection
+          .getSignatureStatuses([signature], {
+            searchTransactionHistory: true,
+          })
+          .catch(() => null);
+
+        const status = statusResult?.value[0] ?? null;
+
+        if (status?.err) {
+          throw new Error(
+            `Transaction failed on-chain: ${JSON.stringify(
+              status.err
+            )}\nSignature: ${signature}`
+          );
+        }
+
+        if (
+          status &&
+          (status.confirmationStatus === "confirmed" ||
+            status.confirmationStatus === "finalized")
+        ) {
+          console.log(
+            "TRANSACTION CONFIRMED THROUGH SIGNATURE STATUS:",
+            signature
+          );
+          return signature;
+        }
+
+        const transactionDetails = await connection
+          .getTransaction(signature, {
+            commitment: "confirmed",
+            maxSupportedTransactionVersion: 0,
+          })
+          .catch(() => null);
+
+        if (transactionDetails?.meta) {
+          if (transactionDetails.meta.err) {
+            throw new Error(
+              `Transaction failed on-chain: ${JSON.stringify(
+                transactionDetails.meta.err
+              )}\nSignature: ${signature}\n${
+                transactionDetails.meta.logMessages?.join("\n") ?? ""
+              }`
+            );
+          }
+
+          console.log(
+            "TRANSACTION CONFIRMED THROUGH TRANSACTION LOOKUP:",
+            signature
+          );
+          return signature;
+        }
+
+        throw new Error(
+          `TRANSACTION SUBMITTED BUT CONFIRMATION IS UNKNOWN.\n` +
+          `Signature: ${signature}\n` +
+          `Do not submit this swap again until this signature has been checked on Devnet.\n` +
+          `Confirmation error: ${
+            confirmationError instanceof Error
+              ? confirmationError.message
+              : String(confirmationError)
+          }`
+        );
+      }
 
       if (confirmation.value.err) {
         const transactionDetails = await connection
@@ -506,7 +793,30 @@ export default function Home() {
     ? marketState(chainMarket)
     : null;
 
-  // Calculate a preview quote using the official PREDICT helper.
+  const isSellDirection =
+    tradeDirection === "yesToUsdc" ||
+    tradeDirection === "noToUsdc";
+
+  const selectedShareName =
+    tradeDirection === "usdcToYes" || tradeDirection === "yesToUsdc"
+      ? "YES"
+      : "NO";
+
+  const selectedShareBalance =
+    tradeDirection === "yesToUsdc"
+      ? yesBalance
+      : tradeDirection === "noToUsdc"
+      ? noBalance
+      : null;
+
+  const tradeInputLabel = isSellDirection
+    ? `Amount of ${selectedShareName} shares to sell`
+    : "{tradeInputLabel}";
+
+  const tradeOutputLabel = isSellDirection
+    ? "Estimated mUSDC output"
+    : `Estimated ${selectedShareName} tokens`;
+
   const tradeQuote = (() => {
     if (!chainMarket || !liveMarketState) return null;
 
@@ -518,6 +828,16 @@ export default function Home() {
       amount > 1000000
     ) {
       return null;
+    }
+
+    if (
+      isSellDirection &&
+      selectedShareBalance !== null &&
+      amount > selectedShareBalance
+    ) {
+      return {
+        error: `You only have ${selectedShareBalance.toFixed(6)} ${selectedShareName} shares available.`,
+      };
     }
 
     try {
@@ -541,8 +861,15 @@ export default function Home() {
       };
     }
   })();
-
   async function executeSwap() {
+    if (swapInProgressRef.current) {
+      console.log("Swap already in progress. Duplicate request blocked.");
+      return;
+    }
+
+    swapInProgressRef.current = true;
+    setSwapInProgress(true);
+
     try {
       if (!phantomProvider || !walletAddress) {
         throw new Error("Connect your Phantom wallet first.");
@@ -560,6 +887,22 @@ export default function Home() {
         amount > 1000000
       ) {
         throw new Error("Enter a valid trade amount.");
+      }
+
+      if (tradeDirection === "yesToUsdc" || tradeDirection === "noToUsdc") {
+        const balances = await refreshShareBalances(walletAddress);
+
+        const available =
+          tradeDirection === "yesToUsdc" ? balances.yes : balances.no;
+
+        const shareName =
+          tradeDirection === "yesToUsdc" ? "YES" : "NO";
+
+        if (amount > available) {
+          throw new Error(
+            `You only have ${available.toFixed(6)} ${shareName} shares available.`
+          );
+        }
       }
 
       const amountIn = Math.floor(amount * 1_000_000);
@@ -595,30 +938,60 @@ export default function Home() {
 
       console.log("PREDICT SWAP CONFIRMED:", signature);
 
-      // Refresh the market account after the swap.
-      const connection = new Connection(DEVNET_RPC, "confirmed");
+      // Refresh the market account after the confirmed swap.
+      try {
+        const connection = new Connection(DEVNET_RPC, "confirmed");
 
-      const readOnlyClient = PmAmmClient.readOnly(
-        connection,
-        PM_AMM_PROGRAM_ID,
-        DEVNET_USDC_MINT
-      );
+        const readOnlyClient = PmAmmClient.readOnly(
+          connection,
+          PM_AMM_PROGRAM_ID,
+          DEVNET_USDC_MINT
+        );
 
-      const updatedMarket = await readOnlyClient.fetchMarket(
-        new PublicKey(createdMarketAddress)
-      );
+        const updatedMarket = await readOnlyClient.fetchMarket(
+          new PublicKey(createdMarketAddress)
+        );
 
-      if (updatedMarket) {
-        setChainMarket(updatedMarket);
+        if (updatedMarket) {
+          setChainMarket(updatedMarket);
+        }
+      } catch (marketRefreshError) {
+        console.error(
+          "Swap confirmed, but market refresh failed:",
+          marketRefreshError
+        );
+
+        setWalletMessage(
+          "Swap confirmed. Market data could not refresh; please refresh the page."
+        );
       }
+      try {
+  await refreshShareBalances(walletAddress);
+} catch (balanceError) {
+  console.error("Could not refresh share balances:", balanceError);
+  setWalletMessage(
+    "Swap confirmed. Please reconnect or refresh to update token balances."
+  );
+}
     } catch (err) {
       console.error("PREDICT SWAP FAILED:", err);
 
+      const errorMessage =
+        err instanceof Error ? err.message : String(err);
+
       setTradeMessage(
-        `Swap failed: ${
-          err instanceof Error ? err.message : String(err)
-        }`
+        errorMessage.startsWith(
+          "TRANSACTION SUBMITTED BUT CONFIRMATION IS UNKNOWN."
+        ) ||
+        errorMessage.startsWith(
+          "TRANSACTION BROADCAST STATUS IS UNKNOWN."
+        )
+          ? errorMessage
+          : `Swap failed: ${errorMessage}`
       );
+    } finally {
+      swapInProgressRef.current = false;
+      setSwapInProgress(false);
     }
   }
 
@@ -808,22 +1181,56 @@ export default function Home() {
                         >
                           Buy NO
                         </button>
-                      </div>
 
-                      <div className="space-y-1">
+                        <button
+                          type="button"
+                          onClick={() => setTradeDirection("yesToUsdc")}
+                          className={`rounded-lg border p-3 text-sm font-semibold transition ${
+                            tradeDirection === "yesToUsdc"
+                              ? "border-green-500 bg-green-500/20 text-green-300"
+                              : "border-slate-700 bg-slate-800 text-slate-300"
+                          }`}
+                        >
+                          Sell YES
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setTradeDirection("noToUsdc")}
+                          className={`rounded-lg border p-3 text-sm font-semibold transition ${
+                            tradeDirection === "noToUsdc"
+                              ? "border-red-500 bg-red-500/20 text-red-300"
+                              : "border-slate-700 bg-slate-800 text-slate-300"
+                          }`}
+                        >
+                          Sell NO
+                        </button>
+                      </div>
+                      {walletAddress && (
+                        <div className="grid grid-cols-2 gap-2 text-xs mb-3">
+                          <div className="rounded-lg bg-slate-800 p-3 text-slate-300">
+                            YES balance:{" "}
+                            {yesBalance === null ? "Loading..." : yesBalance.toFixed(6)}
+                          </div>
+                          <div className="rounded-lg bg-slate-800 p-3 text-slate-300">
+                            NO balance:{" "}
+                            {noBalance === null ? "Loading..." : noBalance.toFixed(6)}
+                          </div>
+                        </div>
+                      )}<div className="space-y-1">
                         <label
                           htmlFor="tradeAmount"
                           className="block text-xs text-slate-400"
                         >
-                          Amount to spend (mUSDC)
+                          {tradeInputLabel}
                         </label>
 
                         <input
                           id="tradeAmount"
                           type="number"
-                          min="0.01"
-                          max="1000000"
-                          step="0.01"
+                          min={isSellDirection ? "0.000001" : "0.01"}
+                          max={isSellDirection ? (selectedShareBalance ?? 0) : 1000000}
+                          step={isSellDirection ? "0.000001" : "0.01"}
                           value={tradeAmount}
                           onChange={(event) =>
                             setTradeAmount(event.target.value)
@@ -848,7 +1255,7 @@ export default function Home() {
                         <div className="rounded-lg bg-slate-800 p-4 space-y-3">
                           <div className="flex justify-between gap-3">
                             <span className="text-xs text-slate-400">
-                              Estimated {tradeDirection === "usdcToYes" ? "YES" : "NO"} tokens
+                              {tradeOutputLabel}
                             </span>
 
                             <span className="text-sm font-semibold text-white text-right">
@@ -872,7 +1279,7 @@ export default function Home() {
                             </span>
 
                             <span className="text-sm font-semibold text-white text-right">
-                              {tradeQuote.minimumOutput.toFixed(6)}
+                              {tradeQuote.minimumOutput.toFixed(6)} {isSellDirection ? "mUSDC" : selectedShareName}
                             </span>
                           </div>
                         </div>
@@ -882,19 +1289,26 @@ export default function Home() {
                         type="button"
                         onClick={executeSwap}
                         disabled={
+                          swapInProgress ||
                           !walletAddress ||
                           !phantomProvider ||
                           !chainMarket ||
                           !tradeQuote ||
                           "error" in tradeQuote ||
+                          (isSellDirection && (
+                            selectedShareBalance === null ||
+                            Number(tradeAmount) > selectedShareBalance
+                          )) ||
                           liveMarketState?.resolved ||
                           liveMarketState?.expired
                         }
                         className="w-full rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-40 disabled:cursor-not-allowed py-3 px-4 text-sm font-semibold transition"
                       >
-                        {walletAddress
-                          ? "Review Swap in Phantom"
-                          : "Connect Wallet to Trade"}
+                        {swapInProgress
+                          ? "Processing Swap..."
+                          : walletAddress
+                            ? (isSellDirection ? `Review Sell ${selectedShareName} in Phantom` : "Review Swap in Phantom")
+                            : "Connect Wallet to Trade"}
                       </button>
 
                       {tradeMessage && (
@@ -912,7 +1326,7 @@ export default function Home() {
               </div>
 
               <p className="text-xs text-amber-300">
-                Swap execution is being verified on Devnet. Do not approve a transaction until we have checked the diagnostic results.
+                Devnet only. Review the trade direction, amount, estimated output, and transaction details in Phantom before approving.
               </p>
             </>
           )}
