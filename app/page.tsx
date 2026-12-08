@@ -79,7 +79,7 @@ export default function Home() {
   const [phantomProvider, setPhantomProvider] =
     useState<PhantomProvider | null>(null);
   const [copied, setCopied] = useState(false);
-  const [createdMarketAddress, setCreatedMarketAddress] = useState("");
+  const [createdMarketAddress, setCreatedMarketAddress] = useState("HkVNA627L4HFRJMsHhZGfVJWVTtuGQNvgBtQWNnSdVoC");
 
   const [chainMarket, setChainMarket] =
     useState<ChainMarketAccount | null>(null);
@@ -112,15 +112,6 @@ export default function Home() {
     }
 
     loadMarket();
-  }, []);
-
-  // Recover the previously created market address.
-  useEffect(() => {
-    const savedAddress = localStorage.getItem("blinkMarketAddress");
-
-    if (savedAddress) {
-      setCreatedMarketAddress(savedAddress);
-    }
   }, []);
 
   // Fetch the actual PREDICT market account from Solana Devnet.
